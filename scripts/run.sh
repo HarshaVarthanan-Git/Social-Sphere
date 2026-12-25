@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 set -eu
-
-mkdir -p out
-javac -encoding UTF-8 -d out src/SocialSphere.java
-java -cp out SocialSphere
+cd "$(dirname "$0")/.."
+mkdir -p build/classes
+javac --release 17 -encoding UTF-8 -d build/classes src/*.java
+exec java -cp build/classes SocialSphere

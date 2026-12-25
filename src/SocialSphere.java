@@ -3,20 +3,15 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 
-import javax.crypto.SecretKeyFactory;
-import javax.crypto.spec.PBEKeySpec;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -33,8 +28,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 public class SocialSphere {
-    private static final int PORT = 8080;
-    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final int PORT = Integer.parseInt(System.getenv().getOrDefault("PORT", "8080"));
+    private static final String HOST = System.getenv().getOrDefault("HOST", "127.0.0.1");
+    private static final int MAX_FORM_BYTES = 65_536;
     private static final DateTimeFormatter TIME =
             DateTimeFormatter.ofPattern("dd MMM yyyy, HH:mm").withZone(ZoneId.systemDefault());
 
@@ -46,11 +42,11 @@ public class SocialSphere {
 
     private void start() throws Exception {
         store.seed();
-        HttpServer server = HttpServer.create(new InetSocketAddress(PORT), 0);
+        HttpServer server = HttpServer.create(new InetSocketAddress(HOST, PORT), 0);
         server.createContext("/", new Router());
-        server.setExecutor(Executors.newFixedThreadPool(12));
+        server.setExecutor(Executors.newSingleThreadExecutor());
         server.start();
-        System.out.println("SocialSphere is running at http://localhost:" + PORT);
+        System.out.println("SocialSphere is running at http://" + HOST + ":" + server.getAddress().getPort());
     }
 
     private final class Router implements HttpHandler {
@@ -110,9 +106,13 @@ public class SocialSphere {
                 } else {
                     notFound(exchange);
                 }
+            } catch (IllegalArgumentException ex) {
+                send(exchange, 400, "text/plain", "Invalid request.");
             } catch (Exception ex) {
-                ex.printStackTrace();
-                send(exchange, 500, "text/plain", "Something went wrong: " + ex.getMessage());
+                System.err.println("Request failed: " + ex.getClass().getSimpleName());
+                send(exchange, 500, "text/plain", "Something went wrong.");
+            } finally {
+                exchange.close();
             }
         }
     }
@@ -226,7 +226,12 @@ public class SocialSphere {
 
     private void updateProfile(HttpExchange exchange, User user) throws IOException {
         Map<String, String> form = form(exchange);
-        user.name = clean(form.get("name"));
+        String name = clean(form.get("name"));
+        if (name.length() < 2) {
+            send(exchange, 400, "text/plain", "Name must contain at least two characters.");
+            return;
+        }
+        user.name = name;
         user.photoUrl = clean(form.get("photoUrl"));
         user.bio = clean(form.get("bio"));
         user.privacy = form.getOrDefault("privacy", "public");
@@ -647,7 +652,11 @@ public class SocialSphere {
     }
 
     private Map<String, String> form(HttpExchange exchange) throws IOException {
-        String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        byte[] bytes = exchange.getRequestBody().readNBytes(MAX_FORM_BYTES + 1);
+        if (bytes.length > MAX_FORM_BYTES) {
+            throw new IllegalArgumentException("Form too large");
+        }
+        String body = new String(bytes, StandardCharsets.UTF_8);
         Map<String, String> values = new HashMap<>();
         if (body.isBlank()) {
             return values;
@@ -756,36 +765,6 @@ public class SocialSphere {
         double h = Math.sin(dLat / 2) * Math.sin(dLat / 2)
                 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
         return 2 * earthRadius * Math.asin(Math.sqrt(h));
-    }
-
-    private static final class Password {
-        private static String hash(String password) {
-            try {
-                byte[] salt = new byte[16];
-                RANDOM.nextBytes(salt);
-                byte[] derived = pbkdf(password.toCharArray(), salt);
-                return Base64.getEncoder().encodeToString(salt) + ":" + Base64.getEncoder().encodeToString(derived);
-            } catch (Exception ex) {
-                throw new IllegalStateException("Could not hash password", ex);
-            }
-        }
-
-        private static boolean verify(String password, String stored) {
-            try {
-                String[] parts = stored.split(":", 2);
-                byte[] salt = Base64.getDecoder().decode(parts[0]);
-                byte[] expected = Base64.getDecoder().decode(parts[1]);
-                byte[] actual = pbkdf(password.toCharArray(), salt);
-                return MessageDigest.isEqual(expected, actual);
-            } catch (Exception ex) {
-                return false;
-            }
-        }
-
-        private static byte[] pbkdf(char[] password, byte[] salt) throws Exception {
-            PBEKeySpec spec = new PBEKeySpec(password, salt, 120_000, 256);
-            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
-        }
     }
 
     private static final class Store {
